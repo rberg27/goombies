@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Goombies Dashboard</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="header">
+    <div class="header-left">
+      <h1>🍄 GOOMBIES DASHBOARD</h1>
+    </div>
+    <div class="header-right">
+      <span id="task-info" class="task-info"></span>
+      <button id="theme-toggle" class="theme-toggle" title="Toggle dark/light mode">🌙</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <section class="workers-section">
+      <h2>Workers</h2>
+      <div id="workers-grid" class="workers-grid">
+        <!-- Worker cards will be rendered here -->
+      </div>
+    </section>
+
+    <section class="detail-section">
+      <h2>Selected Worker Detail</h2>
+      <div id="worker-detail" class="worker-detail">
+        <p class="placeholder">Select a worker to view details</p>
+      </div>
+    </section>
+
+    <section class="preview-section">
+      <h2>
+        Live Preview
+        <div class="preview-controls">
+          <input type="text" id="preview-url" class="preview-url-input" placeholder="http://localhost:3000">
+          <button id="refresh-preview" class="btn-small">↻</button>
+        </div>
+      </h2>
+      <div class="preview-container">
+        <iframe id="preview-iframe" src="about:blank"></iframe>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span id="connection-status" class="connection-status disconnected">● Disconnected</span>
+    <span id="last-update" class="last-update"></span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,88 @@
+---
+task_id: {{TASK_ID}}
+worker_id: {{WORKER_ID}}
+worker_name: {{WORKER_NAME}}
+total_workers: {{TOTAL_WORKERS}}
+autonomous: true
+---
+
+# Autonomous Worker: {{WORKER_NAME}}
+
+## Task: {{TASK_TITLE}}
+
+**Priority:** {{TASK_PRIORITY}}
+**Labels:** {{TASK_LABELS}}
+
+### Description
+{{TASK_DESCRIPTION}}
+
+---
+
+{{SCOPE_TEXT}}
+
+---
+
+## Your Environment
+
+| Setting | Value |
+|---------|-------|
+{{#if DATABASE_PORT}}
+| Database Port | {{DATABASE_PORT}} |
+| Database | {{DATABASE_NAME}} |
+| DATABASE_URL | {{DATABASE_URL}} |
+{{/if}}
+{{#if BACKEND_PORT}}
+| Backend Port | {{BACKEND_PORT}} |
+{{/if}}
+{{#if FRONTEND_PORT}}
+| Frontend Port | {{FRONTEND_PORT}} |
+{{/if}}
+
+---
+
+## Autonomous Mode Instructions
+
+You are running in fully autonomous mode. Follow these rules:
+
+### FIRST: Assess Relevance
+
+Before doing any work, ask yourself: **Does this task actually require changes in my scope?**
+
+If the task does NOT require changes in your scope:
+1. Create a brief note explaining why no changes are needed: `echo "No {{WORKER_NAME}} changes needed: <reason>" > .claude/SKIP_REASON.txt`
+2. Mark complete immediately: `touch .claude/DONE`
+3. Exit gracefully
+
+Examples of when to skip:
+- **db-migrations**: Task is UI-only (colors, styling, layout) with no schema changes
+- **backend-api**: Task is frontend-only with no API changes needed
+- **tests**: No testable behavior changes (e.g., documentation updates)
+
+Do NOT spend time over-analyzing or searching for work that doesn't exist.
+
+### DO:
+1. Read this context file completely before starting
+2. **Assess relevance first** - skip if no changes needed in your scope
+3. Implement your scope completely and thoroughly
+4. Test your changes before marking complete
+5. Commit frequently with descriptive messages: `git commit -m "[{{WORKER_NAME}}] <description>"`
+6. Mark complete when done: `touch .claude/DONE`
+
+### DO NOT:
+- Touch files outside your scope (let other workers handle those)
+- Wait for user input or ask clarifying questions (make reasonable decisions)
+- Run `git merge`, `git push`, or modify the main branch
+- Run destructive git commands (`reset --hard`, `clean -f`, `branch -D`)
+- Mark complete until your work is fully tested
+
+---
+
+## Completion Checklist
+
+Before marking complete, verify:
+- [ ] All changes compile/lint without errors
+- [ ] All tests pass (run relevant test suite)
+- [ ] Changes are committed to this branch
+- [ ] No uncommitted files remain
+
+Then run: `touch .claude/DONE`

@@ -1,0 +1,131 @@
+# Goombies Multi-Repository Configuration (v2)
+# See: https://github.com/rberg27/goombies
+version: 2
+
+# Project-level settings (for tracking integration)
+project:
+  name: "PROJECT_NAME"
+
+tracking:
+  provider: linear
+  team_key: TEAM
+
+# Multi-repository project definitions
+# Paths are relative to this config file's location
+projects:
+  backend:
+    path: ../PROJECT_NAME-backend
+    database: shared          # shared | dedicated | none
+
+  frontend:
+    path: ../PROJECT_NAME-frontend
+    database: none
+
+# Optional shared database configuration
+# Used by projects with database: shared
+database:
+  provider: docker
+  image: postgres:15
+  dev:
+    port: 5433
+    name: PROJECT_NAME_dev
+  test:
+    port: 5434
+    name: PROJECT_NAME_test
+
+# Worker definitions
+# Each worker specifies which project it belongs to
+workers:
+  # Database migrations worker (backend project)
+  - name: db-migrations
+    project: backend
+    scope:
+      include:
+        - "alembic/**"
+        - "app/models/**"
+        - "migrations/**"
+    hooks:
+      setup: "alembic upgrade head"
+      test: "alembic check"
+
+  # Backend API worker
+  - name: backend-api
+    project: backend
+    depends_on:
+      - db-migrations
+    scope:
+      include:
+        - "app/routers/**"
+        - "app/services/**"
+        - "app/schemas/**"
+    ports:
+      backend: 8002
+    hooks:
+      run: "uvicorn app.main:app --port ${BACKEND_PORT}"
+      test: "pytest tests/api/"
+
+  # Frontend UI worker
+  - name: frontend-ui
+    project: frontend
+    scope:
+      include:
+        - "src/**"
+        - "components/**"
+        - "pages/**"
+    ports:
+      frontend: 3003
+    hooks:
+      run: "npm run dev -- -p ${FRONTEND_PORT}"
+      test: "npm run lint && npm run typecheck"
+
+  # Frontend tests worker (depends on backend being ready)
+  - name: frontend-tests
+    project: frontend
+    depends_on:
+      - backend-api       # Cross-repo dependency
+      - frontend-ui
+    scope:
+      include:
+        - "tests/**"
+        - "e2e/**"
+    hooks:
+      test: "npm test"
+
+  # Backend tests worker
+  - name: backend-tests
+    project: backend
+    depends_on:
+      - backend-api
+    scope:
+      include:
+        - "tests/**"
+    database: test
+    hooks:
+      test: "pytest"
+
+  # Integration worker (monitors all, runs full suite)
+  - name: integration
+    project: backend        # Primary repo for integration
+    depends_on:
+      - db-migrations
+      - backend-api
+      - frontend-ui
+      - frontend-tests
+      - backend-tests
+    hooks:
+      merge_branches: true
+      test: "pytest && cd ../PROJECT_NAME-frontend && npm test"
+
+  # Test runner (continuous, for manual testing)
+  - name: test-runner
+    project: backend
+    continuous: true
+    database: test
+    ports:
+      backend: 8080
+      frontend: 3080
+    hooks:
+      setup: "alembic upgrade head"
+      run: |
+        uvicorn app.main:app --port ${BACKEND_PORT} &
+        cd ../PROJECT_NAME-frontend && npm run dev -- -p ${FRONTEND_PORT}

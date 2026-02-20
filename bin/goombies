@@ -1,0 +1,737 @@
+#!/bin/bash
+# Goombies - Parallel Claude Code Worker Orchestration
+# https://github.com/rberg27/goombies
+#
+# Usage: goombies <command> [options]
+
+set -e
+
+# Get script directory
+GOOMBIES_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")/.." && pwd)"
+export GOOMBIES_BIN="${BASH_SOURCE[0]}"
+
+# Source library files
+source "$GOOMBIES_DIR/lib/core/config.sh"
+source "$GOOMBIES_DIR/lib/core/git.sh"
+source "$GOOMBIES_DIR/lib/core/tmux.sh"
+source "$GOOMBIES_DIR/lib/core/monitoring.sh"
+source "$GOOMBIES_DIR/lib/integrations/linear.sh"
+source "$GOOMBIES_DIR/lib/integrations/notify.sh"
+source "$GOOMBIES_DIR/lib/database/docker.sh"
+
+# Print usage
+usage() {
+    cat << EOF
+Goombies v${GOOMBIES_VERSION} - Parallel Claude Code Worker Orchestration
+
+Usage: goombies <command> [task_id] [options]
+
+Commands:
+  run <TASK_ID>      Run workers for a task
+  init               Create .goombies.yaml template in current directory
+  check <TASK_ID>    Check worker status
+  merge <TASK_ID>    Merge completed branches to main
+  cleanup <TASK_ID>  Clean up worktrees, branches, and databases
+  attach <TASK_ID>   Attach to tmux session
+  dashboard <TASK_ID> Open web dashboard to monitor workers
+
+Options:
+  --project <PATH>   Specify project directory (default: auto-detect)
+  --keep-dbs         Keep databases on cleanup
+  --no-db            Skip database setup
+  --watch            Continuously watch status (with check command)
+  -h, --help         Show this help message
+  -v, --version      Show version
+
+Examples:
+  goombies init                     # Create config in current directory
+  goombies run FRI-123              # Run workers for task FRI-123
+  goombies check FRI-123 --watch    # Watch worker status
+  goombies merge FRI-123            # Merge all branches
+  goombies cleanup FRI-123          # Full cleanup
+  goombies attach FRI-123           # Attach to tmux session
+  goombies dashboard FRI-123        # Open web dashboard
+
+EOF
+}
+
+# Print version
+version() {
+    echo "Goombies v${GOOMBIES_VERSION}"
+}
+
+# Check required dependencies
+check_dependencies() {
+    local missing=()
+
+    for cmd in git tmux jq curl; do
+        if ! command -v "$cmd" &> /dev/null; then
+            missing+=("$cmd")
+        fi
+    done
+
+    # yq is required for YAML parsing
+    if ! command -v yq &> /dev/null; then
+        missing+=("yq")
+    fi
+
+    if [ ${#missing[@]} -gt 0 ]; then
+        echo "ERROR: Missing required dependencies: ${missing[*]}"
+        echo ""
+        echo "Install with:"
+        echo "  brew install ${missing[*]}"
+        return 1
+    fi
+
+    return 0
+}
+
+# Command: init
+cmd_init() {
+    local project_dir="${1:-$(pwd)}"
+    local config_file="$project_dir/.goombies.yaml"
+
+    if [ -f "$config_file" ]; then
+        echo "ERROR: .goombies.yaml already exists in $project_dir"
+        echo "Remove it first or edit the existing file."
+        return 1
+    fi
+
+    # Get project name from directory
+    local project_name
+    project_name=$(basename "$project_dir")
+
+    echo "Creating .goombies.yaml in $project_dir"
+
+    # Copy template and replace placeholders
+    sed "s/PROJECT_NAME/${project_name}/g" "$GOOMBIES_DIR/templates/goombies.yaml.tmpl" > "$config_file"
+
+    echo ""
+    echo "Created: $config_file"
+    echo ""
+    echo "Next steps:"
+    echo "  1. Edit .goombies.yaml to match your project structure"
+    echo "  2. Configure tracking.team_key for your Linear team"
+    echo "  3. Adjust workers to match your development workflow"
+    echo "  4. Run: goombies run <TASK_ID>"
+}
+
+# Generate task context file for a worker
+generate_task_context() {
+    local worktree_path="$1"
+    local task_id="$2"
+    local worker_index="$3"
+    local worker_name="$4"
+    local task_json="$5"
+    local config_path="${6:-$GOOMBIES_CONFIG_PATH}"
+
+    local worker_num=$((worker_index + 1))
+    local worker_count
+    worker_count=$(get_worker_count "$config_path")
+
+    # Get task info
+    local task_title
+    task_title=$(get_task_title "$task_json")
+    local task_desc
+    task_desc=$(get_task_description "$task_json")
+    local task_priority
+    task_priority=$(get_task_priority "$task_json")
+    local task_labels
+    task_labels=$(get_task_labels "$task_json")
+
+    # Get worker info
+    local backend_port
+    backend_port=$(get_worker_port "$worker_index" "backend" "$config_path")
+    local frontend_port
+    frontend_port=$(get_worker_port "$worker_index" "frontend" "$config_path")
+    local db_type
+    db_type=$(get_worker_database "$worker_index" "$config_path")
+
+    # Determine database info
+    local db_port=""
+    local db_name=""
+    local db_url=""
+    if [ -n "$GOOMBIES_DB_PROVIDER" ] && [ "$GOOMBIES_DB_PROVIDER" != "null" ]; then
+        if [ "$db_type" = "test" ]; then
+            db_port="$GOOMBIES_DB_TEST_PORT"
+            db_name="$GOOMBIES_DB_TEST_NAME"
+        else
+            db_port="$GOOMBIES_DB_DEV_PORT"
+            db_name="$GOOMBIES_DB_DEV_NAME"
+        fi
+        db_url="postgresql://postgres:dev_password@localhost:${db_port}/${db_name}"
+    fi
+
+    # Generate scope text
+    local scope_text
+    scope_text=$(generate_scope_text "$worker_name" "$worker_index" "$config_path")
+
+    # Create context file
+    mkdir -p "$worktree_path/.claude"
+    cat > "$worktree_path/.claude/task-context.md" << EOF
+---
+task_id: ${task_id}
+worker_id: ${worker_num}
+worker_name: ${worker_name}
+total_workers: ${worker_count}
+autonomous: true
+---
+
+# Autonomous Worker: ${worker_name}
+
+## Task: ${task_title}
+
+**Priority:** ${task_priority}
+**Labels:** ${task_labels}
+
+### Description
+${task_desc}
+
+---
+
+${scope_text}
+
+---
+
+## Your Environment
+
+| Setting | Value |
+|---------|-------|
+EOF
+
+    if [ -n "$db_port" ]; then
+        cat >> "$worktree_path/.claude/task-context.md" << EOF
+| Database Port | ${db_port} |
+| Database | ${db_name} |
+| DATABASE_URL | ${db_url} |
+EOF
+    fi
+
+    if [ "$backend_port" != "null" ] && [ -n "$backend_port" ]; then
+        echo "| Backend Port | ${backend_port} |" >> "$worktree_path/.claude/task-context.md"
+    fi
+
+    if [ "$frontend_port" != "null" ] && [ -n "$frontend_port" ]; then
+        echo "| Frontend Port | ${frontend_port} |" >> "$worktree_path/.claude/task-context.md"
+    fi
+
+    cat >> "$worktree_path/.claude/task-context.md" << 'EOF'
+
+---
+
+## Autonomous Mode Instructions
+
+You are running in fully autonomous mode. Follow these rules:
+
+### DO:
+1. Read this context file completely before starting
+2. Implement your scope completely and thoroughly
+3. Test your changes before marking complete
+4. Commit frequently with descriptive messages: `git commit -m "[WORKER_NAME] <description>"`
+5. Mark complete when done: `touch .claude/DONE`
+
+### DO NOT:
+- Touch files outside your scope (let other workers handle those)
+- Wait for user input or ask clarifying questions (make reasonable decisions)
+- Run `git merge`, `git push`, or modify the main branch
+- Run destructive git commands (`reset --hard`, `clean -f`, `branch -D`)
+- Mark complete until your work is fully tested
+
+---
+
+## Completion Checklist
+
+Before marking complete, verify:
+- [ ] All changes compile/lint without errors
+- [ ] All tests pass (run relevant test suite)
+- [ ] Changes are committed to this branch
+- [ ] No uncommitted files remain
+
+Then run: `touch .claude/DONE`
+EOF
+
+    # Replace placeholder
+    sed -i '' "s/WORKER_NAME/${worker_name}/g" "$worktree_path/.claude/task-context.md" 2>/dev/null || \
+    sed -i "s/WORKER_NAME/${worker_name}/g" "$worktree_path/.claude/task-context.md"
+
+    # Generate .env.worker file
+    cat > "$worktree_path/.env.worker" << EOF
+# Worker environment for ${task_id} - Worker ${worker_num} (${worker_name})
+WORKER_ID=${worker_num}
+WORKER_NAME=${worker_name}
+TASK_ID=${task_id}
+IS_WORKER=true
+EOF
+
+    if [ -n "$db_url" ]; then
+        echo "DATABASE_URL=${db_url}" >> "$worktree_path/.env.worker"
+    fi
+
+    if [ "$backend_port" != "null" ] && [ -n "$backend_port" ]; then
+        echo "BACKEND_PORT=${backend_port}" >> "$worktree_path/.env.worker"
+    fi
+
+    if [ "$frontend_port" != "null" ] && [ -n "$frontend_port" ]; then
+        echo "FRONTEND_PORT=${frontend_port}" >> "$worktree_path/.env.worker"
+    fi
+}
+
+# Command: run
+cmd_run() {
+    local task_id="$1"
+    local project_dir="$2"
+    local skip_db="$3"
+
+    if [ -z "$task_id" ]; then
+        echo "ERROR: Task ID required"
+        echo "Usage: goombies run <TASK_ID>"
+        return 1
+    fi
+
+    # Check if task is already running
+    local session
+    session=$(get_session_name "$task_id")
+    if session_exists "$session"; then
+        echo "WARNING: Task $task_id is already running in session: $session"
+        echo ""
+        read -p "Do you want to restart? [y/N]: " restart_choice
+        if [[ ! "$restart_choice" =~ ^[Yy]$ ]]; then
+            echo "Aborted. Use 'goombies attach $task_id' to view existing session."
+            return 0
+        fi
+        echo "Restarting task..."
+    fi
+
+    # Find and load project config
+    project_dir="${project_dir:-$(find_project_root)}"
+    if [ -z "$project_dir" ]; then
+        echo "ERROR: Could not find project root (no .goombies.yaml or .git found)"
+        return 1
+    fi
+
+    load_config "$project_dir" || return 1
+
+    local is_multi_repo_config="false"
+    is_multi_repo "$GOOMBIES_CONFIG_PATH" && is_multi_repo_config="true"
+
+    echo "=== Goombies: Running Workers for ${task_id} ==="
+    if [ "$is_multi_repo_config" = "true" ]; then
+        echo "Config: Multi-repository (v2)"
+        echo "Projects:"
+        for proj in $(get_project_list "$GOOMBIES_CONFIG_PATH"); do
+            local proj_path
+            proj_path=$(get_project_path "$proj" "$GOOMBIES_CONFIG_PATH")
+            echo "  - $proj: $proj_path"
+        done
+    else
+        echo "Project: $GOOMBIES_PROJECT_NAME ($project_dir)"
+    fi
+    echo ""
+
+    # Fetch Linear task details
+    local task_json="/tmp/${task_id}.json"
+    if ! fetch_linear_task "$task_id" "$task_json"; then
+        echo "WARNING: Could not fetch Linear task details. Using placeholder."
+        echo "{\"title\": \"$task_id\", \"description\": \"Task details not available\"}" > "$task_json"
+    fi
+    print_task_summary "$task_json"
+    echo ""
+
+    # Start databases if configured (for single-repo or shared multi-repo DB)
+    if [ "$skip_db" != "true" ] && [ -n "$GOOMBIES_DB_PROVIDER" ] && [ "$GOOMBIES_DB_PROVIDER" != "null" ]; then
+        echo "Starting databases..."
+        start_project_databases "$GOOMBIES_PROJECT_NAME" \
+            "$GOOMBIES_DB_DEV_PORT" "$GOOMBIES_DB_DEV_NAME" \
+            "$GOOMBIES_DB_TEST_PORT" "$GOOMBIES_DB_TEST_NAME" \
+            "$GOOMBIES_DB_IMAGE"
+        echo ""
+    fi
+
+    # Create worktrees (per-project in multi-repo mode)
+    if [ "$is_multi_repo_config" = "true" ]; then
+        # Ensure all worktree base directories exist
+        for proj in $(get_project_list "$GOOMBIES_CONFIG_PATH"); do
+            local worktree_base
+            worktree_base=$(get_worktree_base_for_project "$proj" "$GOOMBIES_CONFIG_PATH")
+            mkdir -p "$worktree_base"
+        done
+    else
+        local worktree_base
+        worktree_base=$(get_worktree_base "$project_dir")
+        mkdir -p "$worktree_base"
+    fi
+
+    local worker_count
+    worker_count=$(get_worker_count "$GOOMBIES_CONFIG_PATH")
+
+    echo "Creating $worker_count worktrees..."
+    for ((i=0; i<worker_count; i++)); do
+        local worker_name
+        worker_name=$(get_worker_name "$i" "$GOOMBIES_CONFIG_PATH")
+        local worker_num=$((i + 1))
+
+        # Get project-specific paths for multi-repo
+        local worker_project_dir worktree_base
+        if [ "$is_multi_repo_config" = "true" ]; then
+            local worker_project
+            worker_project=$(get_worker_project "$i" "$GOOMBIES_CONFIG_PATH")
+            worker_project_dir=$(get_project_path "$worker_project" "$GOOMBIES_CONFIG_PATH")
+            worktree_base=$(get_worktree_base_for_project "$worker_project" "$GOOMBIES_CONFIG_PATH")
+            echo ""
+            echo "=== Worker $worker_num: $worker_name (project: $worker_project) ==="
+        else
+            worker_project_dir="$project_dir"
+            worktree_base=$(get_worktree_base "$project_dir")
+            echo ""
+            echo "=== Worker $worker_num: $worker_name ==="
+        fi
+
+        local worktree_path
+        worktree_path=$(create_worktree "$worker_project_dir" "$worktree_base" "$task_id" "$worker_num" "$worker_name")
+
+        # Generate task context
+        generate_task_context "$worktree_path" "$task_id" "$i" "$worker_name" "$task_json" "$GOOMBIES_CONFIG_PATH"
+        echo "  Generated task context"
+    done
+
+    echo ""
+    echo "=== Launching Workers ==="
+
+    # Create tmux session
+    local session
+    session=$(get_session_name "$task_id")
+    create_session "$session" "$task_id"
+
+    # Launch each worker
+    for ((i=0; i<worker_count; i++)); do
+        local worker_name
+        worker_name=$(get_worker_name "$i" "$GOOMBIES_CONFIG_PATH")
+        local worker_num=$((i + 1))
+
+        # Get project-specific worktree path
+        local worktree_base
+        if [ "$is_multi_repo_config" = "true" ]; then
+            local worker_project
+            worker_project=$(get_worker_project "$i" "$GOOMBIES_CONFIG_PATH")
+            worktree_base=$(get_worktree_base_for_project "$worker_project" "$GOOMBIES_CONFIG_PATH")
+        else
+            worktree_base=$(get_worktree_base "$project_dir")
+        fi
+
+        local worktree_path
+        worktree_path=$(get_worktree_path "$worktree_base" "$task_id" "$worker_num" "$worker_name")
+
+        echo "Launching Worker $worker_num: $worker_name"
+
+        # Create window
+        create_worker_window "$session" "$worker_name" "$worktree_path"
+
+        # Generate prompt
+        local is_continuous="false"
+        is_worker_continuous "$i" "$GOOMBIES_CONFIG_PATH" && is_continuous="true"
+        local prompt
+        prompt=$(generate_worker_prompt "$worker_name" "$is_continuous")
+
+        # Launch Claude
+        launch_claude_in_window "$session" "$worker_name" "$worktree_path" "$prompt"
+
+        # Small delay
+        sleep 2
+    done
+
+    echo ""
+    echo "=== All Workers Launched ==="
+    print_tmux_help "$session" "$worker_count"
+}
+
+# Command: check
+cmd_check() {
+    local task_id="$1"
+    local project_dir="$2"
+    local watch_mode="$3"
+
+    if [ -z "$task_id" ]; then
+        echo "ERROR: Task ID required"
+        echo "Usage: goombies check <TASK_ID>"
+        return 1
+    fi
+
+    project_dir="${project_dir:-$(find_project_root)}"
+    load_config "$project_dir" || return 1
+
+    local worktree_base
+    worktree_base=$(get_worktree_base "$project_dir")
+
+    if [ "$watch_mode" = "true" ]; then
+        watch_worker_status "$worktree_base" "$task_id" "$GOOMBIES_CONFIG_PATH" 10
+    else
+        check_worker_status "$worktree_base" "$task_id" "$GOOMBIES_CONFIG_PATH"
+    fi
+}
+
+# Command: merge
+cmd_merge() {
+    local task_id="$1"
+    local project_dir="$2"
+
+    if [ -z "$task_id" ]; then
+        echo "ERROR: Task ID required"
+        echo "Usage: goombies merge <TASK_ID>"
+        return 1
+    fi
+
+    project_dir="${project_dir:-$(find_project_root)}"
+    load_config "$project_dir" || return 1
+
+    echo "=== Merging Workers for ${task_id} ==="
+
+    if is_multi_repo "$GOOMBIES_CONFIG_PATH"; then
+        # Multi-repo: merge per-project
+        local worker_count
+        worker_count=$(get_worker_count "$GOOMBIES_CONFIG_PATH")
+
+        # Build list of workers per project
+        declare -A project_workers
+
+        for ((i=0; i<worker_count; i++)); do
+            local worker_name
+            worker_name=$(get_worker_name "$i" "$GOOMBIES_CONFIG_PATH")
+            local worker_project
+            worker_project=$(get_worker_project "$i" "$GOOMBIES_CONFIG_PATH")
+
+            # Skip continuous workers
+            if is_worker_continuous "$i" "$GOOMBIES_CONFIG_PATH"; then
+                continue
+            fi
+
+            # Append worker name to project's list
+            if [ -z "${project_workers[$worker_project]}" ]; then
+                project_workers[$worker_project]="$worker_name"
+            else
+                project_workers[$worker_project]="${project_workers[$worker_project]} $worker_name"
+            fi
+        done
+
+        local any_failed=0
+
+        # Merge branches in each project
+        for proj in "${!project_workers[@]}"; do
+            local proj_path
+            proj_path=$(get_project_path "$proj" "$GOOMBIES_CONFIG_PATH")
+            local workers="${project_workers[$proj]}"
+
+            echo ""
+            echo "=== Merging in project: $proj ==="
+
+            if ! merge_branches_for_project "$proj_path" "$task_id" "$workers" "$GOOMBIES_CONFIG_PATH"; then
+                any_failed=1
+            fi
+        done
+
+        return $any_failed
+    else
+        # Single-repo: use existing function
+        merge_all_worker_branches "$project_dir" "$task_id" "$GOOMBIES_CONFIG_PATH"
+    fi
+}
+
+# Command: cleanup
+cmd_cleanup() {
+    local task_id="$1"
+    local project_dir="$2"
+    local keep_dbs="$3"
+
+    if [ -z "$task_id" ]; then
+        echo "ERROR: Task ID required"
+        echo "Usage: goombies cleanup <TASK_ID>"
+        return 1
+    fi
+
+    project_dir="${project_dir:-$(find_project_root)}"
+    load_config "$project_dir" || return 1
+
+    echo "=== Cleaning Up Workers for ${task_id} ==="
+    echo ""
+
+    # Kill tmux session
+    local session
+    session=$(get_session_name "$task_id")
+    kill_session "$session" || echo "No tmux session found: $session"
+
+    if is_multi_repo "$GOOMBIES_CONFIG_PATH"; then
+        # Multi-repo: clean up each project
+        for proj in $(get_project_list "$GOOMBIES_CONFIG_PATH"); do
+            local proj_path
+            proj_path=$(get_project_path "$proj" "$GOOMBIES_CONFIG_PATH")
+            local worktree_base
+            worktree_base=$(get_worktree_base_for_project "$proj" "$GOOMBIES_CONFIG_PATH")
+
+            echo ""
+            echo "=== Cleaning project: $proj ==="
+
+            # Remove worktrees for this project
+            remove_worktrees_for_project "$proj_path" "$worktree_base" "$task_id"
+
+            # Remove branches for this project
+            remove_branches_for_project "$proj_path" "$task_id"
+        done
+    else
+        # Single-repo cleanup
+        local worktree_base
+        worktree_base=$(get_worktree_base "$project_dir")
+        echo ""
+        remove_worktrees "$project_dir" "$worktree_base" "$task_id"
+
+        echo ""
+        remove_branches "$project_dir" "$task_id"
+    fi
+
+    # Stop databases unless --keep-dbs
+    if [ "$keep_dbs" != "true" ] && [ -n "$GOOMBIES_DB_PROVIDER" ] && [ "$GOOMBIES_DB_PROVIDER" != "null" ]; then
+        echo ""
+        stop_project_databases "$GOOMBIES_PROJECT_NAME"
+    fi
+
+    echo ""
+    echo "=== Cleanup Complete ==="
+}
+
+# Command: attach
+cmd_attach() {
+    local task_id="$1"
+
+    if [ -z "$task_id" ]; then
+        echo "ERROR: Task ID required"
+        echo "Usage: goombies attach <TASK_ID>"
+        return 1
+    fi
+
+    local session
+    session=$(get_session_name "$task_id")
+    attach_session "$session"
+}
+
+# Command: dashboard
+cmd_dashboard() {
+    local task_id="$1"
+    local project_dir="$2"
+
+    if [ -z "$task_id" ]; then
+        echo "ERROR: Task ID required"
+        echo "Usage: goombies dashboard <TASK_ID>"
+        return 1
+    fi
+
+    project_dir="${project_dir:-$(find_project_root)}"
+    if [ -z "$project_dir" ]; then
+        echo "ERROR: Could not find project root (no .goombies.yaml or .git found)"
+        return 1
+    fi
+
+    local dashboard_dir="$GOOMBIES_DIR/dashboard"
+
+    # Check if dependencies are installed
+    if [ ! -d "$dashboard_dir/node_modules" ]; then
+        echo "Installing dashboard dependencies..."
+        (cd "$dashboard_dir" && npm install)
+    fi
+
+    # Launch dashboard server
+    echo "Starting Goombies Dashboard..."
+    TASK_ID="$task_id" PROJECT_DIR="$project_dir" node "$dashboard_dir/server.js"
+}
+
+# Parse arguments and run command
+main() {
+    local command=""
+    local task_id=""
+    local project_dir=""
+    local keep_dbs="false"
+    local skip_db="false"
+    local watch_mode="false"
+
+    # Parse arguments
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            run|init|check|merge|cleanup|attach|dashboard)
+                command="$1"
+                shift
+                ;;
+            --project)
+                project_dir="$2"
+                shift 2
+                ;;
+            --keep-dbs)
+                keep_dbs="true"
+                shift
+                ;;
+            --no-db)
+                skip_db="true"
+                shift
+                ;;
+            --watch)
+                watch_mode="true"
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -v|--version)
+                version
+                exit 0
+                ;;
+            -*)
+                echo "ERROR: Unknown option: $1"
+                usage
+                exit 1
+                ;;
+            *)
+                # Assume it's the task ID
+                if [ -z "$task_id" ]; then
+                    task_id="$1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    # Check dependencies
+    check_dependencies || exit 1
+
+    # Execute command
+    case "$command" in
+        run)
+            cmd_run "$task_id" "$project_dir" "$skip_db"
+            ;;
+        init)
+            cmd_init "$project_dir"
+            ;;
+        check)
+            cmd_check "$task_id" "$project_dir" "$watch_mode"
+            ;;
+        merge)
+            cmd_merge "$task_id" "$project_dir"
+            ;;
+        cleanup)
+            cmd_cleanup "$task_id" "$project_dir" "$keep_dbs"
+            ;;
+        attach)
+            cmd_attach "$task_id"
+            ;;
+        dashboard)
+            cmd_dashboard "$task_id" "$project_dir"
+            ;;
+        "")
+            usage
+            exit 1
+            ;;
+        *)
+            echo "ERROR: Unknown command: $command"
+            usage
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
